@@ -1,6 +1,6 @@
 <?php
 /**
- * Edit routes (role: editor): whitelisted column updates for cars, jobs,
+ * Edit routes (role: editor; master-data edits and retires: admin): whitelisted column updates for cars, jobs,
  * shipments, locations, commodities, stations, ownership and settings, retiring
  * shipments and locations, plus saving/deleting workflows.
  * Field specs map API field name => [column, kind(, lookup)]. Kinds: int,
@@ -601,15 +601,34 @@ function edit_location_patch(array $req)
     return read_location_detail(['params' => ['location' => (string) $id]]);
 }
 
-/** What can still point at a location: label => count query. */
+/** What can still point at a location: label => [table, column]. */
 const EDIT_LOCATION_REFS = [
-    'cars at it' => 'SELECT COUNT(*) FROM cars WHERE current_location_id = ?',
-    'cars homed at it' => 'SELECT COUNT(*) FROM cars WHERE home_location = ?',
-    'shipments loading at it' => 'SELECT COUNT(*) FROM shipments WHERE loading_location = ?',
-    'shipments unloading at it' => 'SELECT COUNT(*) FROM shipments WHERE unloading_location = ?',
-    'empty-return entries' => 'SELECT COUNT(*) FROM empty_locations WHERE location = ?',
-    'car history events' => 'SELECT COUNT(*) FROM history WHERE location = ?',
+    'cars at it' => ['cars', 'current_location_id'],
+    'cars homed at it' => ['cars', 'home_location'],
+    'shipments loading at it' => ['shipments', 'loading_location'],
+    'shipments unloading at it' => ['shipments', 'unloading_location'],
+    'empty-return entries' => ['empty_locations', 'location'],
+    'car history events' => ['history', 'location'],
 ];
+
+/** "N label" for each reference to location $id that exists now. */
+function edit_location_refs($id)
+{
+    $refs = [];
+    foreach (EDIT_LOCATION_REFS as $label => [$table, $col]) {
+        $n = (int) api_db_value("SELECT COUNT(*) FROM `$table` WHERE `$col` = ?", 'i', [$id]);
+        if ($n > 0) {
+            $refs[] = "$n $label";
+        }
+    }
+    return $refs;
+}
+
+function edit_location_in_use($code, array $refs)
+{
+    $what = $refs ? implode(', ', $refs) : 'by a change made while it was being retired';
+    api_error(409, "Location $code is still referenced ($what); move or retire those first");
+}
 
 /**
  * POST /locations/{location}/retire: STS has no out-of-service flag for a
@@ -621,21 +640,24 @@ function edit_location_retire(array $req)
 {
     [$id, $code] = edit_find_location($req['params']['location']);
     edit_no_body();
-    // The lock serialises this with API creates and code changes; the legacy pages
-    // and session tasks take no lock, and the maintenance guard keeps tasks out.
+    // The lock serialises this only with location creates and code changes. The
+    // routes and pages that add references (cars, shipments, empty returns) take
+    // no lock, so the DELETE itself re-checks every reference in one statement.
     return edit_with_create_lock('sts_api_create_location', static function () use ($id, $code) {
-        $refs = [];
-        foreach (EDIT_LOCATION_REFS as $label => $sql) {
-            $n = (int) api_db_value($sql, 'i', [$id]);
-            if ($n > 0) {
-                $refs[] = "$n $label";
-            }
-        }
+        $refs = edit_location_refs($id);
         if ($refs) {
-            api_error(409, "Location $code is still referenced (" . implode(', ', $refs) . '); move or retire those first');
+            edit_location_in_use($code, $refs);
         }
-        if (api_db_exec('DELETE FROM locations WHERE Id = ?', 'i', [$id]) !== 1) {
-            read_not_found('Location'); // removed by someone else since the lookup
+        $sql = 'DELETE FROM locations WHERE Id = ?';
+        foreach (EDIT_LOCATION_REFS as [$table, $col]) {
+            $sql .= " AND NOT EXISTS (SELECT 1 FROM `$table` WHERE `$col` = ?)";
+        }
+        $n = count(EDIT_LOCATION_REFS) + 1;
+        if (api_db_exec($sql, str_repeat('i', $n), array_fill(0, $n, $id)) !== 1) {
+            if (api_db_value('SELECT Id FROM locations WHERE Id = ?', 'i', [$id]) === null) {
+                read_not_found('Location'); // removed by someone else since the lookup
+            }
+            edit_location_in_use($code, edit_location_refs($id)); // referenced since the count
         }
         return ['id' => $id, 'code' => $code, 'deleted' => true];
     });
@@ -694,7 +716,7 @@ function edit_station_patch(array $req)
         read_not_found('Station');
     }
     $id = (int) $req['params']['id'];
-    $cols = edit_build_changes(edit_station_fields(), edit_nonempty_body());
+    $cols = edit_blank_nulls(edit_build_changes(edit_station_fields(), edit_nonempty_body()), ['instructions']);
     edit_update('routing', 'id', $id, $cols);
     return read_station_detail(['params' => ['id' => (string) $id]]);
 }
@@ -842,13 +864,13 @@ api_route('POST', '/cars', 'edit_car_create', 'editor');
 api_route('PATCH', '/jobs/{job}', 'edit_job_patch', 'editor');
 api_route('PATCH', '/shipments/{id}', 'edit_shipment_patch', 'editor');
 api_route('POST', '/shipments', 'edit_shipment_create', 'editor');
-api_route('POST', '/shipments/{id}/retire', 'edit_shipment_retire', 'editor');
+api_route('POST', '/shipments/{id}/retire', 'edit_shipment_retire', 'admin');
 api_route('POST', '/locations', 'edit_location_create', 'editor');
-api_route('PATCH', '/locations/{location}', 'edit_location_patch', 'editor');
-api_route('POST', '/locations/{location}/retire', 'edit_location_retire', 'editor');
-api_route('POST', '/commodities', 'edit_commodity_create', 'editor');
-api_route('PATCH', '/commodities/{commodity}', 'edit_commodity_patch', 'editor');
-api_route('PATCH', '/stations/{id}', 'edit_station_patch', 'editor');
+api_route('PATCH', '/locations/{location}', 'edit_location_patch', 'admin');
+api_route('POST', '/locations/{location}/retire', 'edit_location_retire', 'admin');
+api_route('POST', '/commodities', 'edit_commodity_create', 'admin');
+api_route('PATCH', '/commodities/{commodity}', 'edit_commodity_patch', 'admin');
+api_route('PATCH', '/stations/{id}', 'edit_station_patch', 'admin');
 api_route('PUT', '/ownership/{car}', 'edit_ownership_put', 'editor');
 api_route('PUT', '/settings/{name}', 'edit_setting_put', 'editor');
 api_route('PUT', '/workflows/{name}', 'edit_workflow_put', 'editor');

@@ -666,8 +666,8 @@
     "/locations/{location}": {
       "patch": {
         "summary": "Update a location",
-        "description": "Role: editor. Whitelisted columns; station takes an id or a name. A new code must not be only digits (422) or another location's code (409). A text column set to null is stored empty. Returns the location with its cars.",
-        "x-sts-role": "editor",
+        "description": "Role: admin. Whitelisted columns; station takes an id or a name. A new code must not be only digits (422) or another location's code (409). A text column set to null is stored empty. Returns the location with its cars.",
+        "x-sts-role": "admin",
         "security": [
           {
             "bearerAuth": []
@@ -741,8 +741,8 @@
     "/locations/{location}/retire": {
       "post": {
         "summary": "Retire a location",
-        "description": "Role: editor. STS has no out-of-service flag for a location, so retiring deletes the row, and only when nothing refers to it: no car is at it or homed at it, no shipment (retired ones included) loads or unloads there, no empty-return entry and no car history event names it. Otherwise 409, and the message counts what still refers to it. Takes no body.",
-        "x-sts-role": "editor",
+        "description": "Role: admin. STS has no out-of-service flag for a location, so retiring deletes the row, and only when nothing refers to it: no car is at it or homed at it, no shipment (retired ones included) loads or unloads there, no empty-return entry and no car history event names it. Otherwise 409, and the message counts what still refers to it. Takes no body.",
+        "x-sts-role": "admin",
         "security": [
           {
             "bearerAuth": []
@@ -806,8 +806,8 @@
     "/shipments/{id}/retire": {
       "post": {
         "summary": "Retire a shipment",
-        "description": "Role: editor. Turns the shipment off the way the STS shipment page does: last_ship_date gains 1,000,000 (at least 1,000,001), so order generation never picks it again while its row, car orders, pools and empty returns stay. A shipment is off when last_ship_date > 1,000,000; retiring one that is already off changes nothing. To turn it back on, PATCH last_ship_date. Takes no body.",
-        "x-sts-role": "editor",
+        "description": "Role: admin. Turns the shipment off the way the STS shipment page does: last_ship_date gains 1,000,000 (at least 1,000,001), so order generation never picks it again while its row, car orders, pools and empty returns stay. A shipment is off when last_ship_date > 1,000,000; retiring one that is already off changes nothing. A shipment that never shipped (0) is stored as 1,000,001, so turning it back on by removing the 1,000,000 gives 1, not 0. To turn it back on, PATCH last_ship_date. Takes no body.",
+        "x-sts-role": "admin",
         "security": [
           {
             "bearerAuth": []
@@ -864,8 +864,8 @@
     "/commodities": {
       "post": {
         "summary": "Create a commodity",
-        "description": "Role: editor. Inserts one commodity. 409 if the code exists; a code of only digits is 422. Omitted text columns are stored empty.",
-        "x-sts-role": "editor",
+        "description": "Role: admin. Inserts one commodity. 409 if the code exists; a code of only digits is 422. Omitted text columns are stored empty.",
+        "x-sts-role": "admin",
         "security": [
           {
             "bearerAuth": []
@@ -925,8 +925,8 @@
     "/commodities/{commodity}": {
       "patch": {
         "summary": "Update a commodity",
-        "description": "Role: editor. Code, description and remarks. A new code must not be only digits (422) or another commodity's code (409).",
-        "x-sts-role": "editor",
+        "description": "Role: admin. Code, description and remarks. A new code must not be only digits (422) or another commodity's code (409).",
+        "x-sts-role": "admin",
         "security": [
           {
             "bearerAuth": []
@@ -1000,8 +1000,8 @@
     "/stations/{id}": {
       "patch": {
         "summary": "Update a station's instructions",
-        "description": "Role: editor. Sets the station's instruction text (shown on switch lists). Returns the station with its locations.",
-        "x-sts-role": "editor",
+        "description": "Role: admin. Sets the station's instruction text (shown on switch lists); null is stored empty. Returns the station with its locations.",
+        "x-sts-role": "admin",
         "security": [
           {
             "bearerAuth": []
