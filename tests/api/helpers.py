@@ -69,6 +69,9 @@ PHASE2 = [
     ("DELETE", "/sessions/output"),
     ("POST", "/shipments"), ("POST", "/locations"),
     ("POST", "/car-orders/{waybill}/fill"),
+    ("POST", "/shipments/{id}/retire"), ("PATCH", "/locations/{location}"),
+    ("POST", "/locations/{location}/retire"), ("POST", "/commodities"),
+    ("PATCH", "/commodities/{commodity}"), ("PATCH", "/stations/{id}"),
 ]
 
 
