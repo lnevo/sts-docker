@@ -1,7 +1,8 @@
 <?php
 /**
- * Edit routes (role: editor): whitelisted column updates for cars, jobs,
- * shipments, ownership and settings, plus saving/deleting workflows.
+ * Edit routes (role: editor; master-data edits and retires: admin): whitelisted column updates for cars, jobs,
+ * shipments, locations, commodities, stations, ownership and settings, retiring
+ * shipments and locations, plus saving/deleting workflows.
  * Field specs map API field name => [column, kind(, lookup)]. Kinds: int,
  * nint (nullable), str (max length), text, enum, ref (lookup by id or text).
  * Every query is a prepared statement; unknown fields are a 422.
@@ -84,6 +85,20 @@ function edit_location_fields()
         'remarks' => ['remarks', 'text'],
         'color' => ['color', 'nstr', 255],
     ];
+}
+
+function edit_commodity_fields()
+{
+    return [
+        'code' => ['Code', 'str', 255],
+        'description' => ['Description', 'nstr', 255],
+        'remarks' => ['Remarks', 'text'],
+    ];
+}
+
+function edit_station_fields()
+{
+    return ['instructions' => ['instructions', 'text']];
 }
 
 function edit_job_fields()
@@ -494,6 +509,218 @@ function edit_location_create(array $req)
     api_ok(read_location_detail(['params' => ['location' => (string) $id]]), null, 201);
 }
 
+/* ---------------------------------------------------- retire / locations */
+
+/** STS's own "shipment off" switch: a last_ship_date above this never comes due. */
+const EDIT_SHIPMENT_OFF = 1000000;
+
+/** 422 unless the request has no body (or an empty object). */
+function edit_no_body()
+{
+    if (api_body() !== []) {
+        api_error(422, 'This action takes no request body');
+    }
+}
+
+/**
+ * POST /shipments/{id}/retire: turn the shipment off the way the STS shipment
+ * page does (last_ship_date + 1,000,000), so its row, car orders, pools and
+ * empty returns stay and order generation never picks it again. Already off:
+ * no change. Turning it back on is a PATCH of last_ship_date.
+ */
+function edit_shipment_retire(array $req)
+{
+    if (!ctype_digit($req['params']['id']) || api_db_value('SELECT Id FROM shipments WHERE Id = ?', 'i', [(int) $req['params']['id']]) === null) {
+        read_not_found('Shipment');
+    }
+    $id = (int) $req['params']['id'];
+    edit_no_body();
+    // GREATEST: a shipment that never shipped (0) must still read as off (> 1,000,000).
+    api_db_exec(
+        'UPDATE shipments SET last_ship_date = GREATEST(last_ship_date + ?, ?) WHERE Id = ? AND last_ship_date <= ?',
+        'iiii', [EDIT_SHIPMENT_OFF, EDIT_SHIPMENT_OFF + 1, $id, EDIT_SHIPMENT_OFF]
+    );
+    $ship = read_shipment_detail(['params' => ['id' => (string) $id]]);
+    if ($ship['last_ship_date'] <= EDIT_SHIPMENT_OFF) {
+        api_internal_error("shipment $id retire left last_ship_date at {$ship['last_ship_date']}");
+    }
+    return $ship;
+}
+
+/** [id, code] for a location id or code (no plugin aliases: a write names the row itself). */
+function edit_find_location($ident)
+{
+    $where = [];
+    $types = '';
+    $params = [];
+    read_id_or_text_clause('locations.Id', 'locations.code', $ident, $where, $types, $params);
+    $row = api_db_one('SELECT locations.Id AS id, locations.code FROM locations WHERE ' . $where[0] . ' ORDER BY (locations.Id = ' . (int) $ident . ') DESC LIMIT 1', $types, $params);
+    if (!$row) {
+        read_not_found('Location');
+    }
+    return [(int) $row['id'], $row['code']];
+}
+
+/**
+ * Apply $cols to one row of $table; a code change is checked for digits-only (422)
+ * and for another row with that code (409) under the create lock.
+ */
+function edit_update_coded($table, $code_col, $id, array $cols, $lock, $what)
+{
+    if (!isset($cols[$code_col])) {
+        edit_update($table, 'Id', $id, $cols);
+        return;
+    }
+    $cols[$code_col][1] = trim($cols[$code_col][1]);
+    edit_check_code($cols[$code_col][1]);
+    edit_with_create_lock($lock, static function () use ($table, $code_col, $id, $cols, $what) {
+        if (api_db_value("SELECT Id FROM `$table` WHERE `$code_col` = ? AND Id <> ? LIMIT 1", 'si', [$cols[$code_col][1], $id]) !== null) {
+            api_error(409, "Another $what already has that code");
+        }
+        edit_update($table, 'Id', $id, $cols);
+    });
+}
+
+/** Legacy convention: blank, never NULL, for optional text columns. */
+function edit_blank_nulls(array $cols, array $names)
+{
+    foreach ($names as $c) {
+        if (array_key_exists($c, $cols) && $cols[$c][1] === null) {
+            $cols[$c] = ['s', ''];
+        }
+    }
+    return $cols;
+}
+
+function edit_location_patch(array $req)
+{
+    [$id] = edit_find_location($req['params']['location']);
+    $cols = edit_build_changes(edit_location_fields(), edit_nonempty_body());
+    $cols = edit_blank_nulls($cols, ['track', 'spot', 'rpt_station', 'remarks', 'color']);
+    edit_update_coded('locations', 'code', $id, $cols, 'sts_api_create_location', 'location');
+    return read_location_detail(['params' => ['location' => (string) $id]]);
+}
+
+/** What can still point at a location: label => [table, column]. */
+const EDIT_LOCATION_REFS = [
+    'cars at it' => ['cars', 'current_location_id'],
+    'cars homed at it' => ['cars', 'home_location'],
+    'shipments loading at it' => ['shipments', 'loading_location'],
+    'shipments unloading at it' => ['shipments', 'unloading_location'],
+    'empty-return entries' => ['empty_locations', 'location'],
+    'car history events' => ['history', 'location'],
+];
+
+/** "N label" for each reference to location $id that exists now. */
+function edit_location_refs($id)
+{
+    $refs = [];
+    foreach (EDIT_LOCATION_REFS as $label => [$table, $col]) {
+        $n = (int) api_db_value("SELECT COUNT(*) FROM `$table` WHERE `$col` = ?", 'i', [$id]);
+        if ($n > 0) {
+            $refs[] = "$n $label";
+        }
+    }
+    return $refs;
+}
+
+function edit_location_in_use($code, array $refs)
+{
+    $what = $refs ? implode(', ', $refs) : 'by a change made while it was being retired';
+    api_error(409, "Location $code is still referenced ($what); move or retire those first");
+}
+
+/**
+ * POST /locations/{location}/retire: STS has no out-of-service flag for a
+ * location, and its own Remove button deletes the row outright. Here the row is
+ * deleted only when nothing refers to it (cars, shipments including retired
+ * ones, empty returns, car history); otherwise 409 names what still does.
+ */
+function edit_location_retire(array $req)
+{
+    [$id, $code] = edit_find_location($req['params']['location']);
+    edit_no_body();
+    // The lock serialises this only with location creates and code changes. The
+    // routes and pages that add references (cars, shipments, empty returns) take
+    // no lock, so the DELETE itself re-checks every reference in one statement.
+    return edit_with_create_lock('sts_api_create_location', static function () use ($id, $code) {
+        $refs = edit_location_refs($id);
+        if ($refs) {
+            edit_location_in_use($code, $refs);
+        }
+        $sql = 'DELETE FROM locations WHERE Id = ?';
+        foreach (EDIT_LOCATION_REFS as [$table, $col]) {
+            $sql .= " AND NOT EXISTS (SELECT 1 FROM `$table` WHERE `$col` = ?)";
+        }
+        $n = count(EDIT_LOCATION_REFS) + 1;
+        if (api_db_exec($sql, str_repeat('i', $n), array_fill(0, $n, $id)) !== 1) {
+            if (api_db_value('SELECT Id FROM locations WHERE Id = ?', 'i', [$id]) === null) {
+                read_not_found('Location'); // removed by someone else since the lookup
+            }
+            edit_location_in_use($code, edit_location_refs($id)); // referenced since the count
+        }
+        return ['id' => $id, 'code' => $code, 'deleted' => true];
+    });
+}
+
+/* ------------------------------------------------- commodities / stations */
+
+function edit_commodity_row($id)
+{
+    $row = api_db_one('SELECT Id AS id, Code AS code, Description AS description, Remarks AS remarks FROM commodities WHERE Id = ?', 'i', [$id]);
+    return read_int_cols($row, ['id']);
+}
+
+function edit_find_commodity($ident)
+{
+    $where = [];
+    $types = '';
+    $params = [];
+    read_id_or_text_clause('commodities.Id', 'commodities.Code', $ident, $where, $types, $params);
+    $row = api_db_one('SELECT commodities.Id AS id FROM commodities WHERE ' . $where[0] . ' ORDER BY (commodities.Id = ' . (int) $ident . ') DESC LIMIT 1', $types, $params);
+    if (!$row) {
+        read_not_found('Commodity');
+    }
+    return (int) $row['id'];
+}
+
+function edit_commodity_create(array $req)
+{
+    $body = edit_nonempty_body();
+    edit_require_fields($body, ['code']);
+    $cols = edit_build_changes(edit_commodity_fields(), $body);
+    $cols['Code'][1] = trim($cols['Code'][1]);
+    edit_check_code($cols['Code'][1]);
+    $cols = edit_blank_nulls($cols + ['Description' => ['s', ''], 'Remarks' => ['s', '']], ['Description', 'Remarks']);
+    $id = edit_with_create_lock('sts_api_create_commodity', static function () use ($cols) {
+        if (api_db_value('SELECT Id FROM commodities WHERE Code = ? LIMIT 1', 's', [$cols['Code'][1]]) !== null) {
+            api_error(409, 'A commodity with that code already exists');
+        }
+        return edit_insert('commodities', $cols, 'commodity');
+    });
+    api_ok(edit_commodity_row($id), null, 201);
+}
+
+function edit_commodity_patch(array $req)
+{
+    $id = edit_find_commodity($req['params']['commodity']);
+    $cols = edit_build_changes(edit_commodity_fields(), edit_nonempty_body());
+    $cols = edit_blank_nulls($cols, ['Description', 'Remarks']);
+    edit_update_coded('commodities', 'Code', $id, $cols, 'sts_api_create_commodity', 'commodity');
+    return edit_commodity_row($id);
+}
+
+function edit_station_patch(array $req)
+{
+    if (!ctype_digit($req['params']['id']) || api_db_value('SELECT id FROM routing WHERE id = ?', 'i', [(int) $req['params']['id']]) === null) {
+        read_not_found('Station');
+    }
+    $id = (int) $req['params']['id'];
+    $cols = edit_blank_nulls(edit_build_changes(edit_station_fields(), edit_nonempty_body()), ['instructions']);
+    edit_update('routing', 'id', $id, $cols);
+    return read_station_detail(['params' => ['id' => (string) $id]]);
+}
+
 /* ------------------------------------------------- ownership / settings */
 
 function edit_ownership_put(array $req)
@@ -637,7 +864,13 @@ api_route('POST', '/cars', 'edit_car_create', 'editor');
 api_route('PATCH', '/jobs/{job}', 'edit_job_patch', 'editor');
 api_route('PATCH', '/shipments/{id}', 'edit_shipment_patch', 'editor');
 api_route('POST', '/shipments', 'edit_shipment_create', 'editor');
+api_route('POST', '/shipments/{id}/retire', 'edit_shipment_retire', 'admin');
 api_route('POST', '/locations', 'edit_location_create', 'editor');
+api_route('PATCH', '/locations/{location}', 'edit_location_patch', 'admin');
+api_route('POST', '/locations/{location}/retire', 'edit_location_retire', 'admin');
+api_route('POST', '/commodities', 'edit_commodity_create', 'admin');
+api_route('PATCH', '/commodities/{commodity}', 'edit_commodity_patch', 'admin');
+api_route('PATCH', '/stations/{id}', 'edit_station_patch', 'admin');
 api_route('PUT', '/ownership/{car}', 'edit_ownership_put', 'editor');
 api_route('PUT', '/settings/{name}', 'edit_setting_put', 'editor');
 api_route('PUT', '/workflows/{name}', 'edit_workflow_put', 'editor');

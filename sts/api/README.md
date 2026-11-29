@@ -60,7 +60,7 @@ curl 'http://localhost:8980/sts/api/v1/cars?status=Empty&limit=20'
 | reader   | every GET                                                                                                             |
 | operator | operating moves (load/unload/reposition, fill one order, advance session, run workflows, non-destructive commands), reading tasks |
 | editor   | data edits, saving/deleting workflows, creating cars (optional explicit `id`), shipments and locations                |
-| admin    | backup/restore, warm start, begin/play session, destructive commands, token management, `POST /admin/tasks/{id}/fail` |
+| admin    | backup/restore, warm start, begin/play session, destructive commands, token management, `POST /admin/tasks/{id}/fail`; master-data edits (location PATCH and retire, shipment retire, commodity POST and PATCH, station PATCH) |
 
 Environment (web service):
 
@@ -224,6 +224,25 @@ sign-in) or 403 in each file's own JSON error shape.
 reporting marks or RFID code; `{location}` an id or code; `{job}` an id or name.
 Operate/edit/admin and task routes are added by later stages; the spec at
 `/v1/openapi.json` always lists what is live.
+
+### Master-data edits
+
+Editor: `POST /shipments`, `PATCH /shipments/{id}`, `POST /locations`.
+Admin (none of these are normal operating actions): `POST /shipments/{id}/retire`,
+`PATCH /locations/{location}`, `POST /locations/{location}/retire`,
+`POST /commodities`, `PATCH /commodities/{commodity}` (`{commodity}` an id or code),
+`PATCH /stations/{id}` (`instructions` only; null is stored empty). Unknown
+fields are 422. For locations and commodities, a code of only digits is 422 and
+a code another row already has is 409.
+
+Retiring never breaks history. A shipment is turned off the way the STS
+shipment page does it (`last_ship_date` + 1,000,000; off means
+`last_ship_date > 1000000`), so its car orders and pools stay; a PATCH of
+`last_ship_date` turns it back on. A shipment that never shipped (0) is stored
+as 1,000,001, so taking the 1,000,000 off again gives 1, not 0. A location has no such flag, so it is
+deleted only when nothing refers to it (cars at it or homed there, shipments
+including retired ones, empty returns, car history); otherwise 409 says what
+still does.
 
 ### Adding a route (maintainers)
 
